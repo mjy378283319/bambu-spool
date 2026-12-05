@@ -344,6 +344,8 @@ def test_measured_spool_weights() -> None:
         "兰博": 160.0,
         "Kexcelled": 239.0,
         "爱酷乐": 239.0,
+        "R3D": 200.0,
+        "点维": 172.0,
     }
     for brand, grams in measured.items():
         opts = spool_weight_options(brand)
