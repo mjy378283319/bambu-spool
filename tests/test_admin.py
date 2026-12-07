@@ -134,8 +134,10 @@ def test_normalize() -> None:
           f"实际 {BRAND_PRESETS[10:-1]}")
 
     # 老库里误登记进 custom 的预设名不得把品牌挤到列表末尾（截图里 Polymaker 就是这样）
+    # CI 的 fresh 库此时还没跑过 reset()/init_db()，这里先确保表存在（幂等）。
     from app.brands import brand_choices
     from app.models import Setting
+    init_db()
     with session_scope() as session:
         old = session.get(Setting, "custom_brands")
         existed = old is not None
