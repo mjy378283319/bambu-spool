@@ -75,7 +75,12 @@ def brand_choices(session: Session) -> list[str]:
 
     `custom` 里若混进「其他」要滤掉，否则它会同时出现在中间和末尾，下拉里
     看着就像有两个一样的选项（`add_custom_brand` 已经拦了，这里是兜底）。
+
+    预设优先（2026-12-07）：老库里可能有历史上被误登记进 custom 的预设品牌
+    （截图里 Polymaker 就因此掉到了列表下半段）。这些名字必须从 custom 段剔除，
+    否则会按自定义顺序排到末尾，破坏预设的指定顺序。
     """
-    custom = [b for b in load_custom_brands(session) if b != "其他"]
-    head = [b for b in BRAND_PRESETS if b != "其他" and b not in custom]
+    custom = [b for b in load_custom_brands(session)
+              if b != "其他" and b not in BRAND_PRESETS]
+    head = [b for b in BRAND_PRESETS if b != "其他"]
     return head + custom + ["其他"]

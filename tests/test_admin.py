@@ -119,6 +119,49 @@ def test_normalize() -> None:
         check(f"品牌预设里有：{name}", name in BRAND_PRESETS, str(BRAND_PRESETS))
     check("「其他」排在候选末尾", BRAND_PRESETS[-1] == "其他", str(BRAND_PRESETS))
 
+    # 下拉顺序（2026-12-07 用户指定）：前 10 固定，其余按拼音/字母序。
+    # 这顺序是用户手上高频品牌的快捷入口，被打乱就得每次滚到下面找。
+    front = ["Polymaker", "大简", "点维", "Kexcelled", "魔创",
+             "拓竹", "R3D", "彩多屋", "兰博", "爱丽兹 Allizz"]
+    check("前 10 品牌按用户指定顺序", BRAND_PRESETS[:10] == front,
+          f"实际 {BRAND_PRESETS[:10]}")
+    rest_expected = [
+        "阿米阿米", "爱酷乐", "巴斯夫", "没毛病", "锐造", "三绿 Sunlu", "闪铸",
+        "天瑞", "易泰龙", "卓普", "eSUN易生", "FULLJOY", "FusRock", "GEEK极客",
+        "iBOSS", "Inslogic", "JAYO", "Nature3d", "Raise3D",
+    ]
+    check("其余品牌按拼音/字母序", BRAND_PRESETS[10:-1] == rest_expected,
+          f"实际 {BRAND_PRESETS[10:-1]}")
+
+    # 老库里误登记进 custom 的预设名不得把品牌挤到列表末尾（截图里 Polymaker 就是这样）
+    from app.brands import brand_choices
+    from app.models import Setting
+    with session_scope() as session:
+        old = session.get(Setting, "custom_brands")
+        existed = old is not None
+        backup = old.value if old else "[]"
+    try:
+        with session_scope() as session:
+            row = session.get(Setting, "custom_brands")
+            if row is None:
+                row = Setting(key="custom_brands", value="")
+                session.add(row)
+            row.value = json.dumps(["Polymaker", "自家作坊"], ensure_ascii=False)
+        with session_scope() as session:
+            choices = brand_choices(session)
+        check("混入自定义清单的预设品牌仍在原位",
+              choices[:10] == front, f"实际 {choices[:10]}")
+        check("真正的自定义品牌仍排在预设之后、其他之前",
+              choices[-2:] == ["自家作坊", "其他"], f"实际 {choices[-2:]}")
+    finally:
+        with session_scope() as session:
+            row = session.get(Setting, "custom_brands")
+            if row and existed:
+                row.value = backup
+                session.add(row)
+            elif row:
+                session.delete(row)
+
     # 2026-09 补齐的五个品牌：各种写法都要能归一，且有皮重预设
     new_brands = [
         ("ruizao", "锐造"), ("锐造新材", "锐造"), ("锐造新材料", "锐造"),
