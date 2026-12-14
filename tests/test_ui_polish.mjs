@@ -235,6 +235,7 @@ for (const name of [
   "isDualNozzleState", "nozzleSideText", "renderTempCard", "renderArtChips",
   "finishTone", "finishChipHtml", "spoolRowHtml",
   "brandLogoSlug", "brandMarkColor", "brandIconHtml", "panelCard",
+  "cfBuildPalette", "cfEstimateBg", "cfPixelWeight", "cfSamplesFromImageData",
 ]) {
   if (typeof dbg[name] !== "function") {
     console.error(`panelDebug 缺少导出：${name}（app.js 末尾的 window.panelDebug 里补上）`);
@@ -3072,6 +3073,94 @@ console.log("── AMS 湿度口径 ──");
   }, {});
   check("AMS 卡片实际渲染出 21%", amsCard.includes("湿度 21%"), amsCard.slice(0, 320));
   check("AMS 卡片不再出现「5 级 · 偏潮」", !amsCard.includes("5 级"), amsCard.slice(0, 320));
+}
+
+// ── 图片识色：别把背景/杂物/噪点当成目标色 ─────────────────────
+// 旧版三个根因：边缘中位数估背景、最远点初始化挑中孤立像素、聚类后无过滤。
+// 这里用纯函数喂构造像素，不依赖浏览器和真实图片。
+console.log("");
+console.log("── 图片识色主体筛选 ──");
+{
+  const hexRgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+  const grid = (w, h, paint) => {
+    const out = [];
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const rgb = paint(x, y);
+      if (rgb) out.push({ rgb, x: x / (w - 1), y: y / (h - 1) });
+    }
+    return out;
+  };
+  const sat = (h) => dbg.cfSaturation(hexRgb(h));
+
+  // 1) 白底 90% + 中心红主体 10%
+  const bgSubject = grid(20, 20, (x, y) =>
+    (x >= 6 && x <= 13 && y >= 6 && y <= 13) ? [214, 46, 46] : [252, 252, 252]);
+  const p1 = dbg.cfBuildPalette(bgSubject);
+  check("白底红主体：第一色是主体红", p1.length > 0 && sat(p1[0].hex) > 0.5,
+    JSON.stringify(p1.slice(0, 2)));
+  check("纯白背景不进调色板", !p1.some((c) => dbg.cfLuma(hexRgb(c.hex)) > 246),
+    JSON.stringify(p1));
+  check("权重归一到 1", Math.abs(p1.reduce((a, c) => a + c.weight, 0) - 1) < 1e-6,
+    String(p1.reduce((a, c) => a + c.weight, 0)));
+  check("主体色置信度为高", p1[0] && p1[0].confidence === "高", p1[0] && p1[0].confidence);
+
+  // 2) 角落一小块蓝 = 无关物体
+  const corner = grid(20, 20, (x, y) => {
+    if (x >= 1 && x <= 3 && y >= 1 && y <= 3) return [40, 60, 220];
+    if (x >= 6 && x <= 13 && y >= 6 && y <= 13) return [214, 46, 46];
+    return [252, 252, 252];
+  });
+  const p2 = dbg.cfBuildPalette(corner);
+  check("角落蓝色杂物被空间规则剔除",
+    !p2.some((c) => { const r = hexRgb(c.hex); return r[2] > r[0] * 1.8 && r[2] > r[1] * 1.8; }),
+    JSON.stringify(p2));
+
+  // 3) 单个绿色噪点不得成为独立簇
+  const noise = grid(20, 20, (x, y) => {
+    if (x === 10 && y === 10) return [20, 200, 80];
+    if (x >= 6 && x <= 13 && y >= 6 && y <= 13) return [214, 46, 46];
+    return [252, 252, 252];
+  });
+  const p3 = dbg.cfBuildPalette(noise);
+  check("孤立噪点不进结果",
+    !p3.some((c) => { const r = hexRgb(c.hex); return r[1] > r[0] * 1.5 && r[1] > r[2] * 1.5; }),
+    JSON.stringify(p3));
+
+  // 4) 主体上的深色细节必须保留（避免"过滤过头"）
+  const detail = grid(20, 20, (x, y) => {
+    if (x >= 8 && x <= 11 && y >= 8 && y <= 11) return [120, 22, 22];
+    if (x >= 5 && x <= 14 && y >= 5 && y <= 14) return [220, 62, 62];
+    return [252, 252, 252];
+  });
+  const p4 = dbg.cfBuildPalette(detail);
+  check("主体深色细节未被误杀", p4.length >= 2, JSON.stringify(p4));
+
+  // 5) 高占比黑色主体：黑色是真耗材，不能一刀切当阴影
+  const dark = grid(20, 20, (x, y) =>
+    (x >= 5 && x <= 14 && y >= 5 && y <= 14) ? [10, 10, 10] : [252, 252, 252]);
+  const p5 = dbg.cfBuildPalette(dark);
+  check("高占比黑色主体保留", p5.some((c) => dbg.cfLuma(hexRgb(c.hex)) < 40),
+    JSON.stringify(p5));
+
+  // 6) 渐变灰环境色不抢主体
+  const gradient = grid(20, 20, (x, y) => {
+    if (x >= 7 && x <= 12 && y >= 7 && y <= 12) return [204, 52, 52];
+    const v = 120 + x * 5;
+    return [v, v, v];
+  });
+  const p6 = dbg.cfBuildPalette(gradient);
+  check("渐变灰背景不抢主体", p6.length > 0 && sat(p6[0].hex) > 0.4,
+    JSON.stringify(p6.slice(0, 2)));
+
+  check("空输入安全返回", dbg.cfBuildPalette([]).length === 0);
+  check("同图两次结果一致（确定性）",
+    JSON.stringify(dbg.cfBuildPalette(corner)) === JSON.stringify(p2));
+  check("背景直方图纯度对白底判高",
+    dbg.cfEstimateBg(bgSubject).purity > 0.5,
+    String(dbg.cfEstimateBg(bgSubject).purity));
+  check("背景直方图定位到白色",
+    dbg.cfLuma(dbg.cfEstimateBg(bgSubject).rgb) > 240,
+    JSON.stringify(dbg.cfEstimateBg(bgSubject).rgb));
 }
 
 // ── 汇总 ────────────────────────────────────────────────────────

@@ -5050,8 +5050,215 @@ function cfDrawImage() {
   document.getElementById("cfReset").classList.remove("hidden");
 }
 
-/* 主色提取：先用边框像素估背景色并剔除，再在最远点初始化的 k-means 上聚类。
-   纯 RGB 距离够用了——这一步只决定「哪些像素算一块」，精确色差交给后端。 */
+/* 主色提取：背景直方图 + 空间/饱和度加权 k-means + 置信度过滤。
+   旧版三个根因（用户反馈「背景、杂物、无效信息被当成目标」）：
+     1) 背景只取最外两圈中位数，渐变/局部遮挡就估错；
+     2) 最远点初始化会把孤立噪点挑成簇心，1 个像素被放大成「主色」；
+     3) 纯颜色聚类不看位置、不做置信度过滤，0.3% 的杂色照样进结果。
+   新版：16 级直方图估背景 → 中心位置/饱和度/亮度给像素加权 → 量化 bin
+   滤掉孤立噪点后再初始化 → 带权 k-means → 近色合并 → 低置信度与极端
+   黑白噪声过滤。高占比的黑/白保留（那本身就是耗材色），避免误杀。 */
+const CF_BG_LEVELS = 16;
+const CF_INIT_LEVELS = 12;
+const CF_MIN_WEIGHT = 0.02;      // 低于 2% 的簇视为噪声
+const CF_MERGE_DIST = 20;        // RGB 距离小于此值的簇合并（同一色的光影）
+const CF_MAX_COLORS = 6;
+
+function cfLuma(rgb) {
+  return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+}
+
+function cfSaturation(rgb) {
+  const mx = Math.max(rgb[0], rgb[1], rgb[2]);
+  const mn = Math.min(rgb[0], rgb[1], rgb[2]);
+  return mx <= 0 ? 0 : (mx - mn) / mx;
+}
+
+function cfQuantize(rgb, levels) {
+  const step = 256 / levels;
+  return [0, 1, 2].map((i) => Math.min(levels - 1, Math.floor(rgb[i] / step)));
+}
+
+function cfBinKey(q) { return (q[0] << 8) | (q[1] << 4) | q[2]; }
+
+/* 背景色 = 边缘带的 16 级直方图众数。比中位数稳：局部遮挡不会带偏。
+   purity 低（渐变/复杂场景）时返回 null，交给空间权重处理，不硬剔除。 */
+function cfEstimateBg(samples) {
+  const edge = samples.filter((s) =>
+    s.x < 0.035 || s.x > 0.965 || s.y < 0.035 || s.y > 0.965);
+  if (edge.length < 12) return { rgb: null, purity: 0 };
+  const bins = new Map();
+  for (const s of edge) {
+    const key = cfBinKey(cfQuantize(s.rgb, CF_BG_LEVELS));
+    bins.set(key, (bins.get(key) || 0) + 1);
+  }
+  let bestKey = -1, bestCount = 0;
+  for (const [key, count] of bins) {
+    if (count > bestCount) { bestCount = count; bestKey = key; }
+  }
+  const purity = bestCount / edge.length;
+  if (purity < 0.16 || bestKey < 0) return { rgb: null, purity };
+  const step = 256 / CF_BG_LEVELS;
+  const rgb = [
+    ((bestKey >> 8) & 15) * step + step / 2,
+    ((bestKey >> 4) & 15) * step + step / 2,
+    (bestKey & 15) * step + step / 2,
+  ];
+  return { rgb, purity };
+}
+
+/* 像素权重：与背景越像越低权；中心区域高权；灰/极暗/过曝降权。
+   用权重而不是硬剔除，既压住背景又保住主体上的暗部细节。 */
+function cfPixelWeight(sample, bg, purity) {
+  const rgb = sample.rgb;
+  const bgDist = bg && purity >= 0.16 ? Math.sqrt(cfDist2(rgb, bg)) : 80;
+  const center = 1 - 0.55 * Math.min(1, Math.hypot(sample.x - 0.5, sample.y - 0.5) / 0.7071);
+  const sat = cfSaturation(rgb);
+  const satW = 0.65 + 0.35 * Math.min(1, sat / 0.35);
+  const luma = cfLuma(rgb);
+  const lumaW = (luma < 25 || luma > 235) ? 0.55 : 1;
+  return Math.max(0.05, Math.min(1, bgDist / 70)) * center * satW * lumaW;
+}
+
+/* 从带归一化坐标的像素构建调色板。纯函数，node 沙箱可直接测。 */
+function cfBuildPalette(samples, opts = {}) {
+  if (!samples || !samples.length) return [];
+  const k = Math.max(1, Math.min(8, opts.k || CF_MAX_COLORS));
+  const minWeight = opts.minWeight === undefined ? CF_MIN_WEIGHT : opts.minWeight;
+  const bg = opts.bg === undefined ? cfEstimateBg(samples).rgb : opts.bg;
+  const purity = opts.purity === undefined ? cfEstimateBg(samples).purity : (opts.purity || 0);
+
+  // 纯白/纯黑像素几乎都是 UI、文字或死黑阴影，先滤掉；真耗材不会是 #FFF/#000
+  const usable = samples.filter((s) =>
+    !(Math.min(s.rgb[0], s.rgb[1], s.rgb[2]) >= 250 ||
+      Math.max(s.rgb[0], s.rgb[1], s.rgb[2]) <= 6));
+  if (!usable.length) return [];
+
+  for (const s of usable) s.w = cfPixelWeight(s, bg, purity);
+  const totalW = usable.reduce((a, s) => a + s.w, 0) || 1;
+
+  // 初始化只在「量化 bin 内像素足够多」的候选里挑，孤立噪点没资格当簇心
+  const bins = new Map();
+  for (const s of usable) {
+    const key = cfBinKey(cfQuantize(s.rgb, CF_INIT_LEVELS));
+    const b = bins.get(key) || { n: 0, sum: [0, 0, 0], w: 0 };
+    b.n += 1; b.w += s.w;
+    for (let i = 0; i < 3; i++) b.sum[i] += s.rgb[i];
+    bins.set(key, b);
+  }
+  const minBin = Math.max(2, Math.ceil(usable.length * 0.004));
+  const cand = [...bins.values()]
+    .filter((b) => b.n >= minBin)
+    .map((b) => ({ rgb: b.sum.map((v) => v / b.n), n: b.n }))
+    .sort((a, b) => b.n - a.n);
+  if (!cand.length) return [];
+  const seedCount = Math.min(k, cand.length);
+  const centroids = [cand[0].rgb.slice()];
+  while (centroids.length < seedCount) {
+    let best = null, bestD = -1;
+    for (const c of cand) {
+      let d = Infinity;
+      for (const z of centroids) { const dd = cfDist2(c.rgb, z); if (dd < d) d = dd; }
+      if (d > bestD) { bestD = d; best = c; }
+    }
+    if (!best || bestD <= 0) break;
+    centroids.push(best.rgb.slice());
+  }
+
+  const assign = new Int32Array(usable.length);
+  for (let round = 0; round < 12; round++) {
+    let moved = false;
+    for (let i = 0; i < usable.length; i++) {
+      let best = 0, bestD = Infinity;
+      for (let c = 0; c < centroids.length; c++) {
+        const d = cfDist2(usable[i].rgb, centroids[c]);
+        if (d < bestD) { bestD = d; best = c; }
+      }
+      if (assign[i] !== best) { assign[i] = best; moved = true; }
+    }
+    const sums = centroids.map(() => [0, 0, 0, 0]);
+    for (let i = 0; i < usable.length; i++) {
+      const s = sums[assign[i]], p = usable[i];
+      s[0] += p.rgb[0] * p.w; s[1] += p.rgb[1] * p.w; s[2] += p.rgb[2] * p.w; s[3] += p.w;
+    }
+    for (let c = 0; c < centroids.length; c++) {
+      if (sums[c][3]) centroids[c] = [sums[c][0] / sums[c][3], sums[c][1] / sums[c][3], sums[c][2] / sums[c][3]];
+    }
+    if (!moved && round > 0) break;
+  }
+
+  const clusters = centroids.map((rgb, i) => {
+    let w = 0, n = 0, edgeN = 0, centerN = 0;
+    for (let j = 0; j < usable.length; j++) {
+      if (assign[j] !== i) continue;
+      const s = usable[j];
+      w += s.w; n += 1;
+      if (s.x < 0.2 || s.x > 0.8 || s.y < 0.2 || s.y > 0.8) edgeN += 1;
+      if (s.x >= 0.3 && s.x <= 0.7 && s.y >= 0.3 && s.y <= 0.7) centerN += 1;
+    }
+    return { rgb, w, n, edgeN, centerN };
+  }).filter((c) => c.w > 0).sort((a, b) => b.w - a.w);
+
+  // 近色合并：同一卷料的亮面/暗面不该变成两个「识别结果」
+  const merged = [];
+  for (const c of clusters) {
+    const hit = merged.find((m) => cfDist2(m.rgb, c.rgb) < CF_MERGE_DIST * CF_MERGE_DIST);
+    if (hit) {
+      const t = hit.w + c.w;
+      for (let i = 0; i < 3; i++) hit.rgb[i] = (hit.rgb[i] * hit.w + c.rgb[i] * c.w) / t;
+      hit.w = t; hit.n += c.n; hit.edgeN += c.edgeN; hit.centerN += c.centerN;
+    } else {
+      merged.push({ rgb: c.rgb.slice(), w: c.w, n: c.n, edgeN: c.edgeN, centerN: c.centerN });
+    }
+  }
+  merged.sort((a, b) => b.w - a.w);
+
+  const raw = merged.map((c) => {
+    const sat = cfSaturation(c.rgb);
+    const edgeRatio = c.edgeN / Math.max(1, c.n);
+    // 低饱和且空间铺满画面的是环境色（渐变背景/桌面），不是主体；中心聚集的灰料不降权
+    const centerRatio = (c.centerN / Math.max(1, c.n)) / 0.16;
+    const envLike = sat < 0.08 && centerRatio < 1.5;
+    return {
+      rgb: c.rgb, weight: c.w / totalW * (envLike ? 0.4 : 1), count: c.n,
+      sat, luma: cfLuma(c.rgb), edgeRatio,
+    };
+  });
+
+  // 环境色降权后必须重排：否则原始权重大的灰背景仍排在主体前面
+  raw.sort((a, b) => b.weight - a.weight);
+
+  // 三条噪声规则：
+  //   1) 角落/边缘杂物：空间离群且占比小
+  //   2) 极端黑白 + 低占比：阴影、高光、文字。高占比保留（黑料白料是真耗材）
+  //   3) 置信度下限
+  const kept = raw.filter((c) =>
+    !(c.edgeRatio > 0.75 && c.weight < 0.10)
+    && !(c.sat < 0.04 && (c.luma > 246 || c.luma < 10) && c.weight < 0.12)
+    && c.weight >= minWeight);
+  const picked = (kept.length ? kept : raw.slice(0, 2));
+  const sum = picked.reduce((a, c) => a + c.weight, 0) || 1;
+  return picked.slice(0, CF_MAX_COLORS).map((c) => ({
+    hex: cfHexOf(c.rgb),
+    weight: c.weight / sum,
+    confidence: c.weight >= 0.15 ? "高" : (c.weight >= 0.05 ? "中" : "低"),
+    count: c.count,
+  }));
+}
+
+/* 给 canvas 像素数组套上归一化坐标，再交给纯函数 */
+function cfSamplesFromImageData(data, w, h) {
+  const samples = [];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      if (data[i + 3] < 200) continue;
+      samples.push({ rgb: [data[i], data[i + 1], data[i + 2]], x: x / Math.max(1, w - 1), y: y / Math.max(1, h - 1) });
+    }
+  }
+  return samples;
+}
+
 function cfExtract() {
   if (!CF.img) return;
   const MAX = 140;
@@ -5060,8 +5267,7 @@ function cfExtract() {
   const h = Math.max(1, Math.round(CF.img.height * scale));
 
   const work = document.createElement("canvas");
-  work.width = w;
-  work.height = h;
+  work.width = w; work.height = h;
   const ctx = work.getContext("2d", { willReadFrequently: true });
   ctx.drawImage(CF.img, 0, 0, w, h);
   let data;
@@ -5072,95 +5278,20 @@ function cfExtract() {
     return;
   }
 
-  const pixels = [];
-  for (let i = 0; i < data.length; i += 4) {
-    if (data[i + 3] < 200) continue;                          // 透明像素
-    pixels.push([data[i], data[i + 1], data[i + 2]]);
-  }
-  if (!pixels.length) { toast("这张图没有可用像素", "err"); return; }
+  const samples = cfSamplesFromImageData(data, w, h);
+  if (!samples.length) { toast("这张图没有可用像素", "err"); return; }
 
-  // 背景色 = 最外两圈像素的中位数
-  const border = [];
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      if (x > 1 && x < w - 2 && y > 1 && y < h - 2) continue;
-      const i = (y * w + x) * 4;
-      if (data[i + 3] < 200) continue;
-      border.push([data[i], data[i + 1], data[i + 2]]);
-    }
+  // 采样上限，保证手机上也够快；按行跳采样，保持空间分布均匀
+  let pool = samples;
+  if (pool.length > 12000) {
+    const stride = Math.ceil(pool.length / 12000);
+    pool = pool.filter((_, i) => i % stride === 0);
   }
-  let bg = null;
-  if (border.length >= 20) {
-    const mid = (arr) => { const s = arr.slice().sort((a, b) => a - b); return s[Math.floor(s.length / 2)]; };
-    bg = [mid(border.map((p) => p[0])), mid(border.map((p) => p[1])), mid(border.map((p) => p[2]))];
-  }
-
-  let subject = bg ? pixels.filter((p) => cfDist2(p, bg) > 34 * 34) : pixels;
-  // 主体几乎占满画面时背景估计会失灵，那就别剔了
-  if (subject.length < pixels.length * 0.12) subject = pixels;
-  // 采样上限，保证手机上也够快
-  if (subject.length > 12000) {
-    const stride = Math.ceil(subject.length / 12000);
-    subject = subject.filter((_, i) => i % stride === 0);
-  }
-
-  const clusters = cfKmeans(subject, 6, 12);
-  CF.palette = clusters.map((c) => ({ hex: cfHexOf(c.rgb), weight: c.weight }));
+  const { rgb: bg, purity } = cfEstimateBg(pool);
+  CF.palette = cfBuildPalette(pool, { bg, purity });
   CF.result = null;
   document.getElementById("cfResult").innerHTML = "";
   cfRenderPalette();
-}
-
-function cfKmeans(pixels, k, rounds) {
-  if (!pixels.length) return [];
-  const mean = [0, 0, 0];
-  pixels.forEach((p) => { mean[0] += p[0]; mean[1] += p[1]; mean[2] += p[2]; });
-  mean[0] /= pixels.length; mean[1] /= pixels.length; mean[2] /= pixels.length;
-
-  // 最远点采样初始化：结果是确定的，同一张图不会每次跳色
-  let far = -1, farD = -1;
-  pixels.forEach((p, i) => { const d = cfDist2(p, mean); if (d > farD) { farD = d; far = i; } });
-  const centroids = [pixels[far].slice()];
-  while (centroids.length < k) {
-    let best = 0, bestD = -1;
-    pixels.forEach((p, i) => {
-      let d = Infinity;
-      centroids.forEach((c) => { const dd = cfDist2(p, c); if (dd < d) d = dd; });
-      if (d > bestD) { bestD = d; best = i; }
-    });
-    if (bestD <= 0) break;
-    centroids.push(pixels[best].slice());
-  }
-
-  const assign = new Array(pixels.length).fill(0);
-  for (let round = 0; round < rounds; round++) {
-    let moved = false;
-    for (let i = 0; i < pixels.length; i++) {
-      let best = 0, bestD = Infinity;
-      for (let c = 0; c < centroids.length; c++) {
-        const d = cfDist2(pixels[i], centroids[c]);
-        if (d < bestD) { bestD = d; best = c; }
-      }
-      if (assign[i] !== best) { assign[i] = best; moved = true; }
-    }
-    const sums = centroids.map(() => [0, 0, 0, 0]);
-    for (let i = 0; i < pixels.length; i++) {
-      const s = sums[assign[i]];
-      s[0] += pixels[i][0]; s[1] += pixels[i][1]; s[2] += pixels[i][2]; s[3] += 1;
-    }
-    for (let c = 0; c < centroids.length; c++) {
-      if (sums[c][3]) centroids[c] = [sums[c][0] / sums[c][3], sums[c][1] / sums[c][3], sums[c][2] / sums[c][3]];
-    }
-    if (!moved && round > 0) break;
-  }
-
-  const counts = centroids.map(() => 0);
-  pixels.forEach((p, i) => { counts[assign[i]] += 1; });
-  return centroids
-    .map((c, i) => ({ rgb: c, count: counts[i] }))
-    .filter((c) => c.count > 0)
-    .sort((a, b) => b.count - a.count)
-    .map((c) => ({ rgb: c.rgb, weight: c.count / pixels.length }));
 }
 
 /* 吸管：取点击处 5×5 的平均色 */
@@ -5735,6 +5866,9 @@ window.panelDebug = {
   applyBrandTare, onTareInput, TARE_DEFAULT,
   // 库存页关键字框：与转移弹窗共用同一份过滤口径，别各写一套
   spoolFilteredByKeyword, filteredSpools,
+  // 图片识色：背景估计 / 置信度过滤 / 近色合并，误识别全在这几步产生
+  cfBuildPalette, cfEstimateBg, cfPixelWeight, cfSamplesFromImageData,
+  cfLuma, cfSaturation, cfQuantize, CF_MIN_WEIGHT, CF_MERGE_DIST,
   // 全局状态也放出来：候选列表这类函数读 S，自测要能塞数据进去
   state: S,
 };
